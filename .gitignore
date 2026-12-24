@@ -1,0 +1,10 @@
+# Local session & runtime logs (never commit credentials)
+session.json
+*.session.json
+*.log
+
+# Compiled binaries & release bundles (root-anchored so cmd/hfut-llm-bridge/ is not ignored)
+/hfut-llm-bridge
+/hfut-llm-bridge.exe
+/dist/
+/release/
