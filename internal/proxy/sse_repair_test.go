@@ -111,3 +111,67 @@ func TestStreamAndRepairSSE_ZeroBufferingLatency(t *testing.T) {
 	}
 	_ = pw.Close()
 }
+
+func TestStreamAndRepairSSE_MissingBlankLineBetweenEvents(t *testing.T) {
+	// Upstream omits the blank line that dispatches an SSE event: without a
+	// separator a spec-compliant client merges both data: lines (and [DONE])
+	// into one event whose payload is neither valid JSON nor [DONE].
+	upstream := "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n" +
+		"data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n" +
+		"data: [DONE]\n"
+	var out bytes.Buffer
+	stats, err := StreamAndRepairSSE(&out, strings.NewReader(upstream), nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if stats.ValidEvents != 2 || !stats.SawUpstreamDone {
+		t.Fatalf("unexpected stats: %+v", stats)
+	}
+	want := "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n" +
+		"data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\n" +
+		"data: [DONE]\n\n"
+	if out.String() != want {
+		t.Fatalf("got %q, want %q", out.String(), want)
+	}
+}
+
+func TestStreamAndRepairSSE_SalvagedUsageAfterDataWithoutBlankLine(t *testing.T) {
+	upstream := "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"a\"},\"finish_reason\":\"stop\"}]}\n" +
+		`data: {"id":"1","model":"m","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5,"prompt_tokens_detail`
+	var out bytes.Buffer
+	stats, err := StreamAndRepairSSE(&out, strings.NewReader(upstream), nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if stats.SalvagedUsageEvents != 1 {
+		t.Fatalf("unexpected stats: %+v", stats)
+	}
+	if !strings.Contains(out.String(), "}]}\n\ndata: {") {
+		t.Fatalf("salvaged frame merged into previous event: %q", out.String())
+	}
+}
+
+func TestStreamAndRepairSSE_MetaLineAfterBlankLineNotSplit(t *testing.T) {
+	upstream := "data: {\"id\":\"1\"}\n\nevent: message\ndata: {\"id\":\"2\"}\n\ndata: [DONE]\n\n"
+	var out bytes.Buffer
+	if _, err := StreamAndRepairSSE(&out, strings.NewReader(upstream), nil); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if out.String() != upstream {
+		t.Fatalf("got %q, want %q", out.String(), upstream)
+	}
+}
+
+func TestStreamAndRepairSSE_MetaLineAfterDataStaysInEvent(t *testing.T) {
+	// event:/id: after data: legally belong to the same SSE event and must
+	// not be split from it; only the next data: frame needs a boundary.
+	upstream := "data: {\"id\":\"1\"}\nevent: custom\ndata: {\"id\":\"2\"}\n\ndata: [DONE]\n\n"
+	want := "data: {\"id\":\"1\"}\nevent: custom\n\ndata: {\"id\":\"2\"}\n\ndata: [DONE]\n\n"
+	var out bytes.Buffer
+	if _, err := StreamAndRepairSSE(&out, strings.NewReader(upstream), nil); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if out.String() != want {
+		t.Fatalf("got %q, want %q", out.String(), want)
+	}
+}

@@ -33,6 +33,11 @@ func StreamAndRepairSSE(dst io.Writer, src io.Reader, flusher http.Flusher) (Rep
 	var stats RepairStats
 	br := bufio.NewReaderSize(src, 32*1024)
 	lastLineBlank := true
+	// prevWasData tracks an emitted data: line not yet dispatched by a blank
+	// line. OpenAI chunks are one complete JSON object per data: line, so a
+	// following data: line starts a new event; without an inserted blank
+	// line an SSE client merges both payloads into a single invalid event.
+	prevWasData := false
 
 	flush := func() {
 		if flusher != nil {
@@ -43,6 +48,16 @@ func StreamAndRepairSSE(dst io.Writer, src io.Reader, flusher http.Flusher) (Rep
 	writeBytes := func(p []byte) error {
 		_, err := dst.Write(p)
 		return err
+	}
+	ensureEventBoundary := func() error {
+		if prevWasData && !lastLineBlank {
+			if err := writeBytes([]byte("\n")); err != nil {
+				return err
+			}
+			lastLineBlank = true
+			prevWasData = false
+		}
+		return nil
 	}
 
 	for {
@@ -58,6 +73,7 @@ func StreamAndRepairSSE(dst io.Writer, src io.Reader, flusher http.Flusher) (Rep
 						return stats, err
 					}
 					lastLineBlank = true
+					prevWasData = false
 					flush()
 				}
 
@@ -65,14 +81,15 @@ func StreamAndRepairSSE(dst io.Writer, src io.Reader, flusher http.Flusher) (Rep
 				payload := bytes.TrimSpace(trimmed[len(sseDataPrefix):])
 				if bytes.Equal(payload, sseDoneToken) {
 					stats.SawUpstreamDone = true
-					if !lastLineBlank {
-						// Upstream already emitted its data line; keep framing clean.
+					if err := ensureEventBoundary(); err != nil {
+						return stats, err
 					}
 					if hasNewline {
 						if err := writeBytes(line); err != nil {
 							return stats, err
 						}
 						lastLineBlank = false
+						prevWasData = true
 					} else {
 						if err := writeBytes(sseDoneFrame); err != nil {
 							return stats, err
@@ -82,11 +99,15 @@ func StreamAndRepairSSE(dst io.Writer, src io.Reader, flusher http.Flusher) (Rep
 					flush()
 				} else if len(payload) > 0 && json.Valid(payload) {
 					stats.ValidEvents++
+					if err := ensureEventBoundary(); err != nil {
+						return stats, err
+					}
 					if hasNewline {
 						if err := writeBytes(line); err != nil {
 							return stats, err
 						}
 						lastLineBlank = false
+						prevWasData = true
 					} else {
 						// Complete valid JSON arrived right at EOF without trailing LF.
 						if err := writeBytes(append(trimmed, '\n', '\n')); err != nil {
@@ -99,14 +120,15 @@ func StreamAndRepairSSE(dst io.Writer, src io.Reader, flusher http.Flusher) (Rep
 					// Truncated / malformed JSON tail caused by Wengine WebVPN EOF truncation.
 					// Attempt to salvage token usage fields so Agent Harnesses keep accurate context window meters.
 					if salvaged, ok := salvageTruncatedUsageChunk(payload); ok {
-						if !lastLineBlank {
-							// Keep event boundary intact if previous line wasn't blank.
+						if err := ensureEventBoundary(); err != nil {
+							return stats, err
 						}
 						frame := append(append([]byte("data: "), salvaged...), '\n', '\n')
 						if err := writeBytes(frame); err != nil {
 							return stats, err
 						}
 						lastLineBlank = true
+						prevWasData = false
 						stats.SalvagedUsageEvents++
 						flush()
 					}
@@ -115,6 +137,9 @@ func StreamAndRepairSSE(dst io.Writer, src io.Reader, flusher http.Flusher) (Rep
 				}
 
 			case hasNewline && isSSEMetaLine(trimmed):
+				// Meta lines may legally follow data: within the same event
+				// (e.g. event:/id: after the payload), so never split here;
+				// the boundary is inserted before the next data: frame.
 				if err := writeBytes(line); err != nil {
 					return stats, err
 				}
